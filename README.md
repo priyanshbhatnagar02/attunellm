@@ -83,12 +83,12 @@ One chat of about 129,000 tokens on the same L4, 30 December 2026, against Ollam
 
 | Family | Models |
 | --- | --- |
-| Qwen | Qwen 1.5, 2, 2.5, 3, 3-Next, 3.5, 3.6, 3.8 and 4 (text), and their mixtures of experts |
+| Qwen | Qwen 1.5, 2, 2.5, 3, 3-Next, 3.5, 3.6, 3.8 and 4, and their mixtures of experts; Qwen2.5-VL, Qwen3-VL, 3.5, 3.6 and 3.8 see pictures |
 | Llama | Llama 2 and 3, SmolLM2 and other models of `model_type` `llama` (RoPE scaling of Llama 3.1 and later is not supported yet) |
-| Mistral | Mistral 7B, Ministral, Ministral 3, Mixtral |
+| Mistral | Mistral 7B, Nemo, Small, Ministral, Mixtral, Codestral, Devstral, Magistral, Leanstral, Pixtral, Voxtral and Mamba-Codestral. [Model by model](https://github.com/priyanshbhatnagar02/attunellm/blob/main/docs/GUIDE.md#mistral-and-qwen-what-they-take) |
 | Gemma | Every one: Gemma 1 to 4 and 3n, with pictures and sound where they have them, and PaliGemma, MedGemma, CodeGemma, DiffusionGemma, T5Gemma, RecurrentGemma and the rest. [Model by model](https://github.com/priyanshbhatnagar02/attunellm/blob/main/docs/GUIDE.md#gemma-model-by-model) |
 | Embeddings | BERT, XLM-RoBERTa (bge-m3), NomicBERT, Qwen3-Embedding, EmbeddingGemma |
-| Speech | Whisper, Qwen3-ASR, Parakeet, wav2vec 2 |
+| Speech | Whisper, Qwen3-ASR, Parakeet, wav2vec 2, Voxtral |
 
 ## More
 

@@ -6,7 +6,7 @@ The [README](../README.md#speed) compares AttuneLLM with vLLM, SGLang and Ollama
 
 With speculative decoding an engine guesses the next few tokens, and the model checks them all in one step. Right guesses save steps; wrong ones are thrown away. There are two ways to guess:
 
-- **From the text:** the tokens that followed the same words earlier. This is best where an answer repeats its prompt, as edited code does. vLLM calls it `ngram`, SGLang `NGRAM`.
+- **From the text:** the tokens that followed the same words earlier. AttuneLLM also looks in the answers the server gave before, unless `--draft-own-text` is set. This is best where an answer repeats its prompt, as edited code does. vLLM calls it `ngram`, SGLang `NGRAM`.
 - **With an EAGLE-3 model:** a small model trained for the large one. It can guess new text too.
 
 **AttuneLLM uses both at once when you give it `--draft-model`.** It takes the EAGLE-3 model's guess where the text offers none that is as likely to be right. vLLM and SGLang ran with one of the two at a time. So setting AttuneLLM against their EAGLE-3 runs alone would compare two ways of guessing with one. The README sets it against the faster of their two runs.
@@ -65,6 +65,18 @@ AttuneLLM with both, against the faster run of each other engine:
 - **64 users, chat:** guessing does not pay. It makes AttuneLLM 18% slower with both ways, and 3% slower with guesses from the text alone. The other two were not timed without guessing in this run; in the README's table without guessing all three are level.
 
 Each number is one run, so differences of a few percent may be noise. No engine was tuned for these tasks: other lengths may suit vLLM and SGLang better.
+
+## How many guesses were right
+
+The run above did not count them. Another one did, on 29 December 2026: 64 users on a T4 with the same two models (commit e2f4d05), AttuneLLM guessing both ways.
+
+| Task | From the text: right, of all guessed | By EAGLE-3: right, of all guessed |
+| --- | --- | --- |
+| edit code or text | 7,404 of 9,923 (75%) | 297 of 370 (80%) |
+| maths | 877 of 2,375 (37%) | 4,193 of 6,742 (62%) |
+| chat | 59 of 176 (34%) | 1,252 of 2,459 (51%) |
+
+When code is edited, 96% of the right guesses come from the text. In new text, as in maths and chat, most come from EAGLE-3. The next test counts them for every task and every number of users, and vLLM's too.
 
 ## Correction, 2 January 2027
 

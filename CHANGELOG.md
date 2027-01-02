@@ -1,5 +1,18 @@
 # Changes
 
+## 0.1.3
+
+Mistral's models, and pictures for Qwen.
+
+- **Pictures for Qwen:** Qwen3.5, 3.6 and 3.8, Qwen3-VL and Qwen2.5-VL, their mixtures of experts too, from safetensors, FP8 and GGUF.
+- **Pictures for Mistral:** Mistral Small 3.1 and 3.2, Ministral 3, Magistral, Devstral Small 2 and Pixtral.
+- **Mistral Small 4 and Leanstral,** with their latent attention and 128 experts.
+- **Voxtral** hears in chats and writes down speech. Voxtral Realtime writes down whole clips; it does not listen live yet.
+- **Mamba-Codestral,** which has no attention: a long chat takes no more memory than a short one.
+- **Mistral's own file format** (`params.json`, `consolidated.safetensors`, `tekken.json`), in 8 bits and NVFP4 too, for models published in no other.
+
+Not in it yet: video, pictures for Qwen2-VL and Qwen4, and Mistral Large 4.
+
 ## 0.1.2
 
 Every published Gemma.

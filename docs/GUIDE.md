@@ -120,6 +120,22 @@ attunellm run google/gemma-4-E2B-it "Write down what is said." --sound talk.wav
 | RecurrentGemma | text | a long chat takes no more memory than a short one |
 | EmbeddingGemma 1 and 2 | text | vectors, at `/v1/embeddings` |
 
+## Mistral and Qwen, what they take
+
+| Model | Takes | Good to know |
+| --- | --- | --- |
+| Qwen3.5, 3.6 and 3.8, Qwen3-VL, Qwen2.5-VL | text, pictures | a picture of more than 2 million pixels is made smaller |
+| Qwen4, Qwen3-Next, Qwen2-VL and the other Qwens | text | |
+| Mistral Small 3.1 and 3.2, Ministral 3, Magistral 2509, Devstral Small 2, Pixtral | text, pictures | |
+| Mistral Small 4 | text, pictures | 119 billion weights: 71 GB in NVFP4, or a GGUF of 35 GB and more; experts that do not fit the GPU stay in the computer's memory. No int8 or int4 KV cache |
+| Leanstral | text | the same design |
+| Voxtral Mini 3B and Small 24B | text, sound of up to 20 minutes | also at `/v1/audio/transcriptions` |
+| Voxtral Mini 4B Realtime | sound of up to 10 minutes | writes down whole clips at `/v1/audio/transcriptions`; it does not listen live yet |
+| Mamba-Codestral | text | a chat takes 268 MB, short or long |
+| Mistral 7B, Nemo, Mathstral, Codestral, Mixtral and the other Mistrals | text | |
+
+Mistral Large 3 has the design of Small 4 and 675 billion weights, which no single GPU and few computers hold. Mistral Large 4 is not supported.
+
 ## Common errors
 
 | Message | What to do |
