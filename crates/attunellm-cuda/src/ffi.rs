@@ -450,6 +450,30 @@ unsafe extern "C" {
         scratch: *mut f32,
         out: *mut f32,
     ) -> i32;
+
+    pub fn atl_selective_scan(
+        x: *const f32,
+        heads: i32,
+        head_dim: i32,
+        state_dim: i32,
+        groups: i32,
+        taps: i32,
+        conv: *const f32,
+        conv_bias: *const f32,
+        decay: *const f32,
+        skip: *const f32,
+        step_bias: *const f32,
+        norm: *const f32,
+        eps: f32,
+        spans: *const u32,
+        n_spans: i32,
+        slots: i32,
+        rows: i32,
+        conv_state: *mut f32,
+        state: *mut f32,
+        scratch: *mut f32,
+        out: *mut f32,
+    ) -> i32;
     pub fn atl_clamp(
         x: *mut f32,
         rows: i32,

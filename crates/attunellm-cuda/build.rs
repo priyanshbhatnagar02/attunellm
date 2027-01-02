@@ -12,7 +12,7 @@
 
 include!("build_arch.rs");
 
-const KERNELS: [&str; 16] = [
+const KERNELS: [&str; 17] = [
     "memory",
     "elementwise",
     "rows",
@@ -23,6 +23,7 @@ const KERNELS: [&str; 16] = [
     "moe",
     "attention",
     "griffin",
+    "scan",
     "deltanet",
     "streams",
     "blocks",

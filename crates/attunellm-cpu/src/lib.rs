@@ -21,6 +21,7 @@ pub mod matvec;
 pub mod moe;
 pub mod norm;
 pub mod rope;
+pub mod scan;
 pub mod soften;
 pub mod streams;
 

@@ -19,6 +19,7 @@ use crate::latent::{HeadMatmul, LatentPlace};
 use crate::moe::{ExpertPicks, MoeRoute};
 use crate::quant::{QuantCode, QuantMatrix};
 use crate::rank::{NO_MASK, RankPlan, Ranked, mask_words};
+use crate::scan::{ScanWeights, SelectiveScan};
 use crate::streams::{CausalConv, Streams};
 
 /// What can go wrong on a device.
@@ -1989,6 +1990,35 @@ pub trait Backend: Clone {
         })
     }
 
+    /// Mamba 2's mixer over each chunk of `spans`, token by token. All of a row
+    /// of `x` (`m.in_width()` values) but its gate and its time steps goes
+    /// through the causal convolution and SiLU. Then, in head `h` with time
+    /// step `s = softplus(step_h + step_bias_h)`, every value `v` has states
+    /// `S = e^(s · decay_h) · S + s · writes · v` and gives `S · reads + skip_h
+    /// · v`, times its gate's SiLU; `out`'s row is that, each group of heads
+    /// scaled to root mean square 1 and by `norm`. A chunk that starts its
+    /// sequence has neither states nor inputs before it. `conv_state` holds
+    /// each slot's last inputs, oldest first; `scratch`, `m.scratch(rows)`.
+    #[allow(clippy::too_many_arguments)]
+    fn selective_scan(
+        &self,
+        _x: &Self::Buffer,
+        _m: SelectiveScan,
+        _w: ScanWeights<'_, Self::Buffer>,
+        _eps: f32,
+        _spans: &Self::Indices,
+        _rows: usize,
+        _conv_state: &mut Self::Buffer,
+        _state: &mut Self::Buffer,
+        _scratch: &mut Self::Buffer,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "selective_scan",
+            detail: "this backend has no selective scan".to_string(),
+        })
+    }
+
     /// Values of `gated_delta_rule`'s state a slot takes: a backend may keep
     /// more than the matrices themselves.
     fn recurrent_state_len(&self, net: DeltaNet) -> usize {
@@ -2236,7 +2266,7 @@ fn unsupported(dtype: Dtype) -> BackendError {
     ))
 }
 
-fn shape(op: &'static str, detail: String) -> BackendError {
+pub(crate) fn shape(op: &'static str, detail: String) -> BackendError {
     BackendError::Shape { op, detail }
 }
 

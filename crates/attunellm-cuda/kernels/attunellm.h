@@ -332,6 +332,16 @@ int atl_rg_lru(const float* x, int width, int blocks, int taps, const float* con
                const float* conv_bias, const float* gates, const float* gate_bias,
                const float* decay, const unsigned int* spans, int n_spans, int slots, int rows,
                float* conv_state, float* state, float* scratch, float* out);
+// Mamba 2's mixer (scan.cu): a causal convolution of `taps` and SiLU over all of
+// a row of x but its gate (the first heads x head_dim values) and its time steps
+// (the last, one a head), the states of every head, and a norm of each group.
+// conv_state: slots x (taps - 1) x channels; state: slots x heads x head_dim x
+// state_dim; scratch: rows x channels. Chunks as in atl_conv1d_silu.
+int atl_selective_scan(const float* x, int heads, int head_dim, int state_dim, int groups, int taps,
+                       const float* conv, const float* conv_bias, const float* decay,
+                       const float* skip, const float* step_bias, const float* norm, float eps,
+                       const unsigned int* spans, int n_spans, int slots, int rows,
+                       float* conv_state, float* state, float* scratch, float* out);
 // RMSNorm of each value head of x (rows x n_v_heads x v_dim) times silu(z),
 // or sigmoid(z) with `sigmoid_gate`, z at column z_at of each row of input.
 int atl_gated_rms_norm(const float* x, const float* input, int in_width, int z_at,

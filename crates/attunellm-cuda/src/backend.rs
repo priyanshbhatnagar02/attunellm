@@ -29,8 +29,9 @@ use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, BlockIndex, CausalConv, Conv1d, Conv2d,
     DeltaNet, DeviceBuffer, DeviceIndices, Dtype, ExpertPicks, HeadMatmul, IQ_FORMATS, LISTED,
     LatentPlace, MAX_MIX, MoeRoute, NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode,
-    QuantMatrix, RankPlan, Ranked, RelPosAttention, RgLru, RgLruWeights, RowMix, SPAN, Streams,
-    TILE_FIELDS, check_mix_rows, f32_to_f16, mask_words,
+    QuantMatrix, RankPlan, Ranked, RelPosAttention, RgLru, RgLruWeights, RowMix, SPAN, ScanWeights,
+    SelectiveScan, Streams, TILE_FIELDS, check_mix_rows, check_selective_scan, f32_to_f16,
+    mask_words,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices, Quant};
@@ -2519,6 +2520,70 @@ impl Backend for CudaBackend {
                         w.gates.as_ptr(),
                         w.gate_bias.as_ptr(),
                         w.decay.as_ptr(),
+                        spans.as_ptr(),
+                        n,
+                        sl,
+                        r,
+                        conv_state.as_mut_ptr(),
+                        state.as_mut_ptr(),
+                        scratch.as_mut_ptr(),
+                        out.as_mut_ptr(),
+                    )
+                })
+            },
+        )
+    }
+
+    fn selective_scan(
+        &self,
+        x: &CudaBuffer,
+        m: SelectiveScan,
+        w: ScanWeights<'_, CudaBuffer>,
+        eps: f32,
+        spans: &CudaIndices,
+        rows: usize,
+        conv_state: &mut CudaBuffer,
+        state: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "selective_scan";
+        let all = [w.conv, w.conv_bias, w.decay, w.skip, w.step_bias, w.norm];
+        f32s(op, &all)?;
+        f32s(op, &[x, conv_state, state, scratch, out])?;
+        let weights = all.map(DeviceBuffer::len);
+        let (own, states) = ([x.len(), out.len()], [conv_state.len(), state.len()]);
+        // As in `rg_lru`, the kernels clamp every chunk to `rows` and skip a
+        // slot beyond the state.
+        let slots = check_selective_scan(m, rows, own, weights, states, scratch.len())?;
+        let n_spans = spans.count() / SPAN;
+        let mut dims = [0; 5];
+        for (to, from) in (dims.iter_mut()).zip([m.heads, m.head_dim, m.state, m.groups, m.taps]) {
+            *to = int(op, from)?;
+        }
+        let [heads, head_dim, state_dim, groups, taps] = dims;
+        let (n, sl, r) = (int(op, n_spans)?, int(op, slots)?, int(op, rows)?);
+        // SAFETY: as in `rg_lru`, with the sizes checked above.
+        self.timed(
+            op,
+            [n_spans, m.inner(), rows],
+            rows * m.states() * 8 + n_spans * m.states() * 8,
+            || {
+                check(unsafe {
+                    ffi::atl_selective_scan(
+                        x.as_ptr(),
+                        heads,
+                        head_dim,
+                        state_dim,
+                        groups,
+                        taps,
+                        w.conv.as_ptr(),
+                        w.conv_bias.as_ptr(),
+                        w.decay.as_ptr(),
+                        w.skip.as_ptr(),
+                        w.step_bias.as_ptr(),
+                        w.norm.as_ptr(),
+                        eps,
                         spans.as_ptr(),
                         n,
                         sl,

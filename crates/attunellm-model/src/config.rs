@@ -44,7 +44,9 @@
 //! implemented (RoPE scalings other than YaRN, Qwen2's `use_sliding_window`,
 //! biases elsewhere, another activation) is refused.
 
-use attunellm_core::{BlockIndex, CausalConv, DeltaNet, MoeRoute, RgLru, RopeAxes, Streams};
+use attunellm_core::{
+    BlockIndex, CausalConv, DeltaNet, MoeRoute, RgLru, RopeAxes, SelectiveScan, Streams,
+};
 use serde::Deserialize;
 
 use crate::error::ModelError;
@@ -69,6 +71,7 @@ pub enum Architecture {
     Gemma4,
     VaultGemma,
     RecurrentGemma,
+    Mamba2,
 }
 
 /// Gemma 3n's AltUp: `inputs` streams of the hidden state; stream 0 goes
@@ -100,6 +103,7 @@ impl Architecture {
             Architecture::Gemma4 => "gemma4",
             Architecture::VaultGemma => "vaultgemma",
             Architecture::RecurrentGemma => "recurrent_gemma",
+            Architecture::Mamba2 => "mamba2",
         }
     }
 }
@@ -188,6 +192,8 @@ pub enum LayerKind {
     Linear,
     /// An RG-LRU beside a gate: a recurrent state too (RecurrentGemma).
     Recurrence,
+    /// Mamba 2's mixer, which is the whole layer: no feed-forward after it.
+    Scan,
 }
 
 /// Latent attention (Mistral Small 4, as DeepSeek V3): the matrices that
@@ -256,6 +262,8 @@ pub struct LlamaConfig {
     pub delta_net: Option<DeltaNet>,
     /// The RG-LRU layers', likewise.
     pub rg_lru: Option<RgLru>,
+    /// Shape of the `Scan` layers' mixer (Mamba 2).
+    pub scan: Option<SelectiveScan>,
     /// Biases on what a layer's two halves give, and on its feed-forward's
     /// gate (RecurrentGemma).
     pub layer_biases: bool,
@@ -471,6 +479,8 @@ struct RawConfig {
     /// Qwen4's.
     output_gate_type: Option<String>,
     full_attention_interval: Option<usize>,
+    /// Mamba 2's `SelectiveScan` (`fill_mamba2`).
+    scan: Option<[usize; 5]>,
     /// RecurrentGemma's.
     lru_width: Option<usize>,
     conv1d_width: Option<usize>,
@@ -668,6 +678,89 @@ fn fill_recurrent_gemma(config: &mut serde_json::Value) {
     }
 }
 
+/// A Mamba 2's config in the words of the others. It has no attention and no
+/// feed-forward, and no length its texts must keep to.
+fn fill_mamba2(config: &mut serde_json::Value) -> Result<(), ModelError> {
+    let odd = [
+        ("use_bias", true),
+        ("use_conv_bias", false),
+        ("rms_norm", false),
+    ];
+    if let Some((name, value)) = odd.iter().find(|(name, v)| config[*name] == *v) {
+        return Err(ModelError::Unsupported(format!(
+            "a Mamba 2 with `{name}` {value}"
+        )));
+    }
+    if config["hidden_act"].as_str().is_some_and(|a| a != "silu") {
+        return Err(ModelError::Unsupported("a Mamba 2 without SiLU".into()));
+    }
+    // Infinity, where a limit is none, is null (`plain_json`).
+    let limit = |i: usize| config["time_step_limit"][i].as_f64();
+    if limit(0).unwrap_or(0.0) > 0.0 || limit(1).is_some_and(|l| l < 1e6) {
+        return Err(ModelError::Unsupported(
+            "a Mamba 2 whose time steps have limits".into(),
+        ));
+    }
+    let number = |name: &str, usual: u64| config[name].as_u64().unwrap_or(usual);
+    let (hidden, layers) = (number("hidden_size", 4096), number("num_hidden_layers", 64));
+    let inner = (config["expand"].as_f64().unwrap_or(2.0) * hidden as f64) as u64;
+    let (heads, head_dim) = (number("num_heads", 128), number("head_dim", 64));
+    if heads * head_dim != inner {
+        return Err(ModelError::Config(format!(
+            "{heads} heads of {head_dim} values for {inner} in all"
+        )));
+    }
+    let (state, groups) = (number("state_size", 128), number("n_groups", 8));
+    let taps = number("conv_kernel", 4);
+    let eps = config["layer_norm_epsilon"].as_f64().unwrap_or(1e-5);
+    let longest = number("max_position_embeddings", 32_768);
+    config["scan"] = vec![heads, head_dim, state, groups, taps].into();
+    config["layer_types"] = vec!["scan"; layers as usize].into();
+    for (name, value) in [
+        ("num_attention_heads", 1.into()),
+        ("num_key_value_heads", 1.into()),
+        ("head_dim", 16.into()),
+        ("intermediate_size", 1.into()),
+        ("rms_norm_eps", eps.into()),
+        ("max_position_embeddings", longest.into()),
+    ] as [(&str, serde_json::Value); 6]
+    {
+        config[name] = value;
+    }
+    Ok(())
+}
+
+/// `text`, which may be JSON as Python writes it, with an `Infinity` or a `NaN`
+/// where a number stands: those as `null`.
+pub fn plain_json(text: &str) -> std::borrow::Cow<'_, str> {
+    const WORDS: [&str; 3] = ["-Infinity", "Infinity", "NaN"];
+    if !WORDS.iter().any(|w| text.contains(w)) {
+        return text.into();
+    }
+    let (mut out, mut rest, mut quoted) = (String::with_capacity(text.len()), text, false);
+    while let Some(c) = rest.chars().next() {
+        let word = WORDS.iter().find(|w| !quoted && rest.starts_with(**w));
+        let n = match word {
+            Some(w) => {
+                out.push_str("null");
+                w.len()
+            }
+            None => {
+                // A quote inside a string stands behind a backslash.
+                let n = match c {
+                    '\\' if quoted => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+                    _ => c.len_utf8(),
+                };
+                quoted ^= c == '"';
+                out.push_str(&rest[..n]);
+                n
+            }
+        };
+        rest = &rest[n..];
+    }
+    out.into()
+}
+
 impl LlamaConfig {
     /// A T5Gemma: a decoder of Gemma 2's layers, or of Gemma 3's for the second,
     /// and an encoder of the same.
@@ -726,7 +819,8 @@ impl LlamaConfig {
     /// Parses and checks a `config.json`.
     pub fn from_json(text: &str) -> Result<Self, ModelError> {
         let config = |e: serde_json::Error| ModelError::Config(e.to_string());
-        let mut json: serde_json::Value = serde_json::from_str(text).map_err(config)?;
+        let mut json: serde_json::Value =
+            serde_json::from_str(&plain_json(text)).map_err(config)?;
         if matches!(json["model_type"].as_str(), Some("t5gemma" | "t5gemma2")) {
             return Self::t5_gemma(&json);
         }
@@ -754,6 +848,9 @@ impl LlamaConfig {
         }
         if json["model_type"] == "recurrent_gemma" {
             fill_recurrent_gemma(&mut json);
+        }
+        if json["model_type"] == "mamba2" {
+            fill_mamba2(&mut json)?;
         }
         // The Qwens that see are those that read text, with an eye.
         let plain = match json["model_type"].as_str() {
@@ -800,6 +897,7 @@ impl LlamaConfig {
             "gemma4_text" | "gemma4_unified_text" | "embedding_gemma2_text" => Architecture::Gemma4,
             "gemma3n_text" => Architecture::Gemma3n,
             "recurrent_gemma" => Architecture::RecurrentGemma,
+            "mamba2" => Architecture::Mamba2,
             other => {
                 return Err(ModelError::Unsupported(format!("model_type `{other}`")));
             }
@@ -815,6 +913,7 @@ impl LlamaConfig {
                 | Architecture::RecurrentGemma
         );
         let griffin = architecture == Architecture::RecurrentGemma;
+        let mamba = architecture == Architecture::Mamba2;
         let gemma3 = architecture == Architecture::Gemma3;
         let gemma3n = architecture == Architecture::Gemma3n;
         let gemma4 = architecture == Architecture::Gemma4;
@@ -1005,6 +1104,7 @@ impl LlamaConfig {
                     "indexed_attention" if qwen4 => Ok(LayerKind::Attention),
                     "linear_attention" if hybrid => Ok(LayerKind::Linear),
                     "recurrent" if griffin => Ok(LayerKind::Recurrence),
+                    "scan" if mamba => Ok(LayerKind::Scan),
                     "sliding_attention" if per_type_windows => {
                         if let Some(s) = sliding_layers.get_mut(i) {
                             *s = true;
@@ -1288,6 +1388,22 @@ impl LlamaConfig {
             }
             false => None,
         };
+        let scan = match raw.scan {
+            Some([heads, head_dim, state, groups, taps]) => {
+                let scan = SelectiveScan {
+                    heads,
+                    head_dim,
+                    state,
+                    groups,
+                    taps,
+                };
+                if !scan.valid() {
+                    return Err(ModelError::Unsupported(format!("{scan:?}")));
+                }
+                Some(scan)
+            }
+            None => None,
+        };
         let (hyper, index, ngrams) = match qwen4 {
             true => qwen4_parts(&raw, &layer_kinds, rotary_dim)?,
             false => (None, None, Vec::new()),
@@ -1381,6 +1497,7 @@ impl LlamaConfig {
             attn_output_gate: hybrid,
             delta_net,
             rg_lru,
+            scan,
             layer_biases: griffin,
             // Gemma 4's norms scale by their weights as stored; GGUF files
             // already hold Gemma's 1 + w.
@@ -1609,6 +1726,7 @@ impl LlamaConfig {
     pub fn recurrent(&self) -> bool {
         self.delta_net.is_some()
             || self.rg_lru.is_some()
+            || self.scan.is_some()
             || self.index.is_some()
             || !self.ngrams.is_empty()
     }

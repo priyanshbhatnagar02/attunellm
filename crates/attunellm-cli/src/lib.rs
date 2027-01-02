@@ -876,9 +876,14 @@ pub fn tokenizer_dir(dir: &Path) -> std::path::PathBuf {
 }
 
 pub(crate) fn read(path: &Path) -> Result<String, EngineError> {
-    std::fs::read_to_string(path).map_err(|source| EngineError::Read {
+    let text = std::fs::read_to_string(path).map_err(|source| EngineError::Read {
         path: path.display().to_string(),
         source,
+    })?;
+    // Mamba-Codestral's has an Infinity, which Python reads and JSON has not.
+    Ok(match path.ends_with("config.json") {
+        true => attunellm_model::config::plain_json(&text).into_owned(),
+        false => text,
     })
 }
 

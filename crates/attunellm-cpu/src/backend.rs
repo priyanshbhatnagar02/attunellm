@@ -27,8 +27,9 @@ use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, BlockIndex, CausalConv, Conv1d, Conv2d,
     DeltaNet, DeviceIndices, Dtype, ExpertPicks, HeadMatmul, HostIndices, LISTED, LatentPlace,
     MoeRoute, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan, Ranked,
-    RelPosAttention, RgLru, RgLruWeights, RowMix, Streams, TILE_FIELDS, check_mix_rows, rank_row,
-    round_head_to_int4, round_head_to_int8, round_to_f16, round_to_i8, spread_head,
+    RelPosAttention, RgLru, RgLruWeights, RowMix, ScanWeights, SelectiveScan, Streams, TILE_FIELDS,
+    check_mix_rows, check_selective_scan, rank_row, round_head_to_int4, round_head_to_int8,
+    round_to_f16, round_to_i8, spread_head,
 };
 
 use crate::activation::gelu;
@@ -37,7 +38,6 @@ use crate::blocks;
 use crate::conformer;
 use crate::conv;
 use crate::deltanet;
-use crate::griffin;
 use crate::latent;
 use crate::moe;
 use crate::norm::{layer_norm, rms_norm};
@@ -45,6 +45,7 @@ use crate::rope::{frequencies, query_scale, rope_table};
 use crate::soften;
 use crate::streams;
 use crate::{add_in_place, silu_mul};
+use crate::{griffin, scan};
 
 /// The CPU, running the reference kernels on host memory.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1053,6 +1054,27 @@ impl Backend for CpuBackend {
         let slots = check_rg_lru(lru, rows, own, weights, states, scratch.len())?;
         check_spans("rg_lru", spans.values(), slots, rows)?;
         griffin::rg_lru(x, lru, w, spans.values(), [conv_state, state], out);
+        Ok(())
+    }
+
+    fn selective_scan(
+        &self,
+        x: &Vec<f32>,
+        m: SelectiveScan,
+        w: ScanWeights<'_, Vec<f32>>,
+        eps: f32,
+        spans: &HostIndices,
+        rows: usize,
+        conv_state: &mut Vec<f32>,
+        state: &mut Vec<f32>,
+        scratch: &mut Vec<f32>,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        let all = [w.conv, w.conv_bias, w.decay, w.skip, w.step_bias, w.norm];
+        let (own, states) = ([x.len(), out.len()], [conv_state.len(), state.len()]);
+        let slots = check_selective_scan(m, rows, own, all.map(Vec::len), states, scratch.len())?;
+        check_spans("selective_scan", spans.values(), slots, rows)?;
+        scan::selective_scan(x, m, w, eps, spans.values(), [conv_state, state], out);
         Ok(())
     }
 

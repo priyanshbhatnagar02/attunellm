@@ -37,9 +37,9 @@ use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, BlockAsk, BlockIndex, DeltaNet,
     DeviceBuffer, DeviceIndices, Dtype, EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError,
     HeadAsk, KernelCheck, LanguageModel, NearLayout, PageMove, PagedAttention, Pooling, Precision,
-    QkvLayout, QkvPrep, RankPlan, Ranked, RgLruWeights, RowMix, SPAN, ScoreRules, SeqChunk,
-    TENSOR_PREFILL_ROWS, WeightSource, attention_tiles, int8_cache_fits, is_media_token, pool,
-    worst_head,
+    QkvLayout, QkvPrep, RankPlan, Ranked, RgLruWeights, RowMix, SPAN, ScanWeights, ScoreRules,
+    SeqChunk, TENSOR_PREFILL_ROWS, WeightSource, attention_tiles, int8_cache_fits, is_media_token,
+    pool, worst_head,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -61,7 +61,7 @@ use crate::stacked::Stacked;
 use crate::streams::{DeviceHyper, DeviceIndex, DeviceNgram, StreamScratch};
 use crate::weights::{
     LayerBiases, LlamaWeightSet, LlamaWeights, Mixer, Mlp, MoeNorms, PleTables, PleWeights,
-    RecurrenceWeights,
+    RecurrenceWeights, ScanLayerWeights,
 };
 
 /// One layer on the device, with the matrices one step reads together
@@ -197,6 +197,11 @@ enum DeviceMixer<T> {
         state: usize,
         w: Box<RecurrenceWeights<T>>,
     },
+    /// Mamba 2's mixer, and nothing after it in its layer.
+    Scan {
+        state: usize,
+        w: Box<ScanLayerWeights<T>>,
+    },
 }
 
 impl<T: DeviceBuffer> DeviceMixer<T> {
@@ -217,6 +222,7 @@ impl<T: DeviceBuffer> DeviceMixer<T> {
                 let mut both = [&w.w_x, &w.w_y].into_iter();
                 both.all(|w| b.matmul_takes_halves(w, rows))
             }
+            DeviceMixer::Scan { w, .. } => b.matmul_takes_halves(&w.w_in, rows),
         }
     }
 }
@@ -847,6 +853,22 @@ impl<B: Backend> Llama<B> {
                         }),
                     }
                 }
+                Mixer::Scan(w) => {
+                    n_linear += 1;
+                    DeviceMixer::Scan {
+                        state: n_linear - 1,
+                        w: Box::new(ScanLayerWeights {
+                            w_in: upload_matrix(b, &[&w.w_in], wd, hidden)?,
+                            conv: b.upload(&w.conv)?,
+                            conv_bias: b.upload(&w.conv_bias)?,
+                            decay: b.upload(&w.decay)?,
+                            skip: b.upload(&w.skip)?,
+                            step_bias: b.upload(&w.step_bias)?,
+                            norm: b.upload(&w.norm)?,
+                            w_out: upload_matrix(b, &[&w.w_out], wd, w.w_out.len() / hidden)?,
+                        }),
+                    }
+                }
             };
             layers.push(DeviceLayer {
                 biases: match &l.biases {
@@ -1233,7 +1255,7 @@ impl<B: Backend> Llama<B> {
         let net = match (c.delta_net, n_linear) {
             (_, 0) => None,
             (Some(net), _) => Some(stored_as(net, wd)),
-            (None, _) if c.rg_lru.is_some() => None,
+            (None, _) if c.rg_lru.is_some() || c.scan.is_some() => None,
             (None, _) => {
                 return Err(ModelError::Config(
                     "linear layers without a Gated DeltaNet shape".to_string(),
@@ -1256,13 +1278,14 @@ impl<B: Backend> Llama<B> {
             q_dim,
             if c.attn_output_gate { c.q_dim() } else { 0 },
         ];
-        let linear = match (net, c.rg_lru) {
-            (Some(net), _) => {
+        let linear = match (net, c.rg_lru, c.scan) {
+            (Some(net), ..) => {
                 let value = net.value_dim();
                 [net.in_width(), net.conv_dim(), value, value]
             }
-            (None, Some(lru)) => [lru.width, lru.width, lru.scratch(1), lru.width],
-            (None, None) => [0; 4],
+            (_, Some(lru), _) => [lru.width, lru.width, lru.scratch(1), lru.width],
+            (.., Some(m)) => [m.in_width(), 0, m.scratch(1), m.inner()],
+            _ => [0; 4],
         };
         let feeds = [2 * widest_ff, widest_ff];
         let experts = c.moe.map_or([0; 7], |m| {
@@ -1389,6 +1412,7 @@ impl<B: Backend> Llama<B> {
             c.max_intermediate(),
             c.max_q_dim(),
             net.map_or(0, |net| net.value_dim()),
+            c.scan.map_or(0, |m| m.inner()),
             c.streams().values(),
             c.ngrams.iter().map(|n| n.dim).max().unwrap_or(0),
         ];
@@ -1413,10 +1437,11 @@ impl<B: Backend> Llama<B> {
         // layer its convolution's and its matrices; and Qwen4's sums of
         // unfinished blocks and its n-gram embeddings' convolutions.
         let state_lens = {
-            let (conv, rec) = match (net, c.rg_lru) {
-                (Some(net), _) => (net.conv_state(), b.recurrent_state_len(net)),
-                (None, Some(lru)) => (lru.conv_state(), lru.width),
-                (None, None) => (0, 0),
+            let (conv, rec) = match (net, c.rg_lru, c.scan) {
+                (Some(net), ..) => (net.conv_state(), b.recurrent_state_len(net)),
+                (_, Some(lru), _) => (lru.conv_state(), lru.width),
+                (.., Some(m)) => (m.conv_state(), m.states()),
+                _ => (0, 0),
             };
             let sums = c.index.map_or(0, |i| i.dim);
             let own = [
@@ -1441,7 +1466,10 @@ impl<B: Backend> Llama<B> {
             // A chat that is to be as long as can be has its last turns'
             // snapshots, and leaves the rest to the KV cache.
             let most = layout.fit.map_or(usize::MAX, |_| 2 + 2 * n);
-            (slots, places_that_fit(n, slot_bytes, left, kept).min(most))
+            // Without attention there is no KV cache to leave room for.
+            let share = if kv_heads.is_empty() { 1 } else { 8 };
+            let places = places_that_fit(n, slot_bytes, left, kept, share);
+            (slots, places.min(most))
         } else {
             (n, 0)
         };
@@ -2725,6 +2753,48 @@ impl<B: Backend> Llama<B> {
                     b.mul(&mut s.normed, &s.conv, n * lru.width)?;
                     b.matmul(&w.w_out, &s.normed, n, lru.width, &mut self.proj)?;
                 }
+                DeviceMixer::Scan { state, w } => {
+                    let (Some(m), Some(s)) = (c.scan, &mut self.linear) else {
+                        return Err(ModelError::Config(
+                            "a Mamba 2 layer without its scratch".to_string(),
+                        ));
+                    };
+                    b.matmul(&w.w_in, &self.xb, n, d, &mut s.input)?;
+                    b.store_as(&mut self.xb, Dtype::F32)?;
+                    let mixer = ScanWeights {
+                        conv: &w.conv,
+                        conv_bias: &w.conv_bias,
+                        decay: &w.decay,
+                        skip: &w.skip,
+                        step_bias: &w.step_bias,
+                        norm: &w.norm,
+                    };
+                    b.selective_scan(
+                        &s.input,
+                        m,
+                        mixer,
+                        eps,
+                        &self.spans,
+                        n,
+                        &mut self.conv_states[*state],
+                        &mut self.rec_states[*state],
+                        &mut s.core,
+                        &mut s.normed,
+                    )?;
+                    b.matmul(&w.w_out, &s.normed, n, m.inner(), &mut self.proj)?;
+                }
+            }
+            if let DeviceMixer::Scan { .. } = &layer.mixer {
+                // x += mixer, normed for the next layer when there is one.
+                match layers.get(l + 1) {
+                    Some(next) => {
+                        b.store_as(&mut self.xb, halves(next.mixer.takes_halves(b, n)))?;
+                        let (x, xb) = (&mut self.x, &mut self.xb);
+                        b.add_rms_norm(x, &self.proj, &next.attn_norm, eps, n, xb)?
+                    }
+                    None => b.add_in_place(&mut self.x, &self.proj, n * d)?,
+                }
+                continue;
             }
             if let Some(biases) = &layer.biases {
                 b.bias_add(&mut self.proj, &biases.mixed, n)?;
@@ -3450,18 +3520,19 @@ fn slots_that_fit(
 }
 
 /// Places for snapshots of a sequence's recurrent state: a quarter of the
-/// sequences asked for, 8 to 64, in at most an eighth of what is `free` after
-/// the running sequences' own.
+/// sequences asked for, 8 to 64, in at most the `share`th part of what is
+/// `free` after the running sequences' own.
 fn places_that_fit(
     asked: usize,
     slot_bytes: usize,
     free: Option<usize>,
     kept: fn(usize) -> usize,
+    share: usize,
 ) -> usize {
     let want = (asked / 4).clamp(8, 64);
     match free {
         None => want,
-        Some(free) => want.min(free.saturating_sub(kept(free)) / 8 / slot_bytes.max(1)),
+        Some(free) => want.min(free.saturating_sub(kept(free)) / share / slot_bytes.max(1)),
     }
 }
 

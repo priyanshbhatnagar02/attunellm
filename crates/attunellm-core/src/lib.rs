@@ -24,6 +24,7 @@ pub mod prefix;
 pub mod quant;
 pub mod rank;
 pub mod sampling;
+pub mod scan;
 pub mod scheduler;
 pub mod serve;
 mod step_time;
@@ -72,6 +73,7 @@ pub use rank::{
 pub use sampling::{
     Rng, Sampler, SamplingParams, TokenLogprobs, cut_loop, loop_length, token_logprobs,
 };
+pub use scan::{ScanWeights, SelectiveScan, check_selective_scan};
 pub use scheduler::{
     DraftStats, Drafts, Event, LPM_WINDOW, Policy, Request, Scheduler, SchedulerConfig,
     StatePlaces, StepCosts,

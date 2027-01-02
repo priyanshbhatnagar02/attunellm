@@ -131,6 +131,48 @@ fn first_tokens(dir: &std::path::Path) -> Vec<u32> {
     done.completions[0].ids.clone()
 }
 
+/// Mamba 2, which has no attention, and a config.json that Python writes and
+/// JSON does not know: with an `Infinity`.
+#[test]
+fn a_model_without_attention_opens_and_generates() {
+    let fixtures = [
+        env!("CARGO_MANIFEST_DIR"),
+        "../attunellm-model/tests/fixtures",
+    ];
+    let fixtures: PathBuf = fixtures.iter().collect();
+    let dir = std::env::temp_dir().join(format!("attunellm-mamba-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (from, name) in [
+        ("tiny_mamba2", "config.json"),
+        ("tiny_mamba2", "model.safetensors"),
+        ("tiny_qwen3_vl", "tokenizer.json"),
+    ] {
+        std::fs::copy(fixtures.join(from).join(name), dir.join(name)).unwrap();
+    }
+    let limits = Limits {
+        max_context: 64,
+        max_tokens: 64,
+        ..Limits::default()
+    };
+    let mut engine = Engine::open(&dir, limits, Device::Cpu).unwrap();
+    let options = GenOptions {
+        max_new: 8,
+        ignore_eos: true,
+        ..GenOptions::default()
+    };
+    let prompts = ["look at this", "what is this and that"].map(String::from);
+    let done = engine.complete_batch(&prompts, &options).unwrap();
+    let whole: Vec<_> = done.completions.iter().map(|c| c.ids.clone()).collect();
+    assert!(whole.iter().all(|ids| ids.len() == 8));
+    // The same one at a time.
+    for (prompt, want) in prompts.iter().zip(&whole) {
+        let one = [prompt.clone()];
+        let done = engine.complete_batch(&one, &options).unwrap();
+        assert_eq!(done.completions[0].ids, *want, "{prompt}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A model in two files, as Hugging Face's cache has them: links whose names
 /// say which part each is, to files whose names do not.
 #[test]

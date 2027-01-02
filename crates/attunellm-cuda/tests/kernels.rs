@@ -2650,6 +2650,94 @@ fn x_row(logits: &[f32], vocab: usize, r: usize, temperature: f32) -> Vec<f64> {
     row.iter().map(|v| weight(v) / total).collect()
 }
 
+/// Mamba 2's mixer: one token a chunk, and chunks of several, one of which
+/// starts its sequence, then a step that takes up their states.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn the_selective_scan_matches_the_cpu() {
+    use attunellm_core::{ScanWeights, SelectiveScan};
+    let (g, c) = (gpu(), CpuBackend);
+    // Mamba-Codestral's, and small ones whose heads are of every width.
+    for (heads, head_dim, state, groups, taps) in [
+        (128, 64, 128, 8, 4),
+        (8, 8, 16, 2, 4),
+        (6, 32, 64, 3, 3),
+        (4, 4, 4, 4, 2),
+        (2, 64, 256, 1, 8),
+    ] {
+        let m = SelectiveScan {
+            heads,
+            head_dim,
+            state,
+            groups,
+            taps,
+        };
+        let weights = [
+            data(m.conv_dim() * taps, 41),
+            data(m.conv_dim(), 42),
+            data(heads, 43).iter().map(|v| -(3.0 * v).exp()).collect(),
+            data(heads, 44),
+            data(heads, 45).iter().map(|v| 2.0 * v - 2.0).collect(),
+            data(m.inner(), 46),
+        ];
+        fn named<T>(
+            [conv, conv_bias, decay, skip, step_bias, norm]: &[T; 6],
+        ) -> ScanWeights<'_, T> {
+            ScanWeights {
+                conv,
+                conv_bias,
+                decay,
+                skip,
+                step_bias,
+                norm,
+            }
+        }
+        let on_gpu = weights.each_ref().map(|w| up(&g, w));
+        let slots = 4;
+        let (conv, states) = (
+            data(slots * m.conv_state(), 47),
+            data(slots * m.states(), 48),
+        );
+        let mut host = [conv.clone(), states.clone()];
+        let mut device = [up(&g, &conv), up(&g, &states)];
+        let steps: [(&[u32], usize); 3] = [
+            (&[0, 7, 2, 1, 7, 5, 0, 0], 12),
+            (&[0, 1, 2, 0, 1, 1, 0, 0, 2, 1, 3, 1], 3),
+            (&[0, 40, 3, 0], 40),
+        ];
+        for (k, (spans, rows)) in steps.into_iter().enumerate() {
+            let x = data(rows * m.in_width(), 50 + k as u64);
+            let (hi, gi) = indices_of(&g, spans);
+            let (mut want, mut room) = (vec![0.0; rows * m.inner()], vec![0.0; m.scratch(rows)]);
+            let [hc, hs] = &mut host;
+            let w = named(&weights);
+            c.selective_scan(&x, m, w, 1e-5, &hi, rows, hc, hs, &mut room, &mut want)
+                .unwrap();
+            let mut got = g.alloc(rows * m.inner()).unwrap();
+            let mut room = g.alloc(m.scratch(rows)).unwrap();
+            let [dc, ds] = &mut device;
+            let (w, gx) = (named(&on_gpu), up(&g, &x));
+            g.selective_scan(&gx, m, w, 1e-5, &gi, rows, dc, ds, &mut room, &mut got)
+                .unwrap();
+            let got = down(&g, &got, rows * m.inner());
+            assert_close("selective_scan", &got, &want, 1e-3);
+            let past = down(&g, dc, slots * m.conv_state());
+            assert_close("its inputs", &past, &host[0], TOL);
+            let states = down(&g, ds, slots * m.states());
+            assert_close("its states", &states, &host[1], 1e-3);
+        }
+    }
+}
+
+/// A step's spans for both backends.
+fn indices_of(g: &CudaBackend, spans: &[u32]) -> (HostIndices, CudaIndices) {
+    let mut host = HostIndices::new(spans.len());
+    CpuBackend.write_indices(spans, 1000, &mut host).unwrap();
+    let mut device = g.alloc_indices(spans.len()).unwrap();
+    g.write_indices(spans, 1000, &mut device).unwrap();
+    (host, device)
+}
+
 /// RecurrentGemma's recurrent unit: one token a chunk, and chunks of several,
 /// one of which starts its sequence, then a step that takes up their states.
 #[test]

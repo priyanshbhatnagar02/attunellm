@@ -143,12 +143,29 @@ pub struct RecurrenceWeights<T = Vec<f32>, M = T> {
     pub w_out: M,
 }
 
+/// A Mamba 2 layer's weights.
+#[derive(Clone)]
+pub struct ScanLayerWeights<T = Vec<f32>, M = T> {
+    /// What makes the mixer's input row: `SelectiveScan::in_width() × hidden`.
+    pub w_in: M,
+    /// `ScanWeights`.
+    pub conv: T,
+    pub conv_bias: T,
+    pub decay: T,
+    pub skip: T,
+    pub step_bias: T,
+    pub norm: T,
+    /// `hidden × inner`.
+    pub w_out: M,
+}
+
 /// What mixes tokens in one layer.
 #[derive(Clone)]
 pub enum Mixer<T = Vec<f32>, M = T> {
     Attention(AttentionWeights<T, M>),
     Linear(LinearWeights<T, M>),
     Recurrence(RecurrenceWeights<T, M>),
+    Scan(ScanLayerWeights<T, M>),
 }
 
 /// Biases on what a layer's halves give, and on its feed-forward's inner
@@ -361,6 +378,16 @@ impl<T, M> LayerWeights<T, M> {
                 gates: w.gates,
                 gate_bias: w.gate_bias,
                 decay: w.decay,
+                w_out: f(w.w_out)?,
+            }),
+            Mixer::Scan(w) => Mixer::Scan(ScanLayerWeights {
+                w_in: f(w.w_in)?,
+                conv: w.conv,
+                conv_bias: w.conv_bias,
+                decay: w.decay,
+                skip: w.skip,
+                step_bias: w.step_bias,
+                norm: w.norm,
                 w_out: f(w.w_out)?,
             }),
         };
@@ -771,6 +798,12 @@ const RECURRENT_GEMMA: [(&str, &str); 4] = [
     (".mlp.", ".mlp_block."),
 ];
 
+/// Mamba 2's for the embeddings and a layer's one norm.
+const MAMBA: [(&str, &str); 2] = [
+    ("embed_tokens", "embeddings"),
+    (".input_layernorm.", ".norm."),
+];
+
 /// Reads `c`'s decoder from `source`.
 fn reader<'a>(
     source: &'a dyn WeightSource,
@@ -787,6 +820,7 @@ fn reader<'a>(
         names: match c.architecture {
             _ if c.source.is_some() || c.reach.is_some() => &T5_GEMMA,
             Architecture::RecurrentGemma => &RECURRENT_GEMMA,
+            Architecture::Mamba2 => &MAMBA,
             _ => &[],
         },
     }
@@ -809,6 +843,9 @@ fn decoder_prefix(source: &dyn WeightSource, c: &LlamaConfig) -> &'static str {
         let norm = |p: &str| format!("{p}layers.0.pre_self_attn_layernorm.weight");
         let found = parts.iter().find(|p| has_tensor(source, &norm(p)));
         return found.copied().unwrap_or(first);
+    }
+    if c.architecture == Architecture::Mamba2 {
+        return "backbone.";
     }
     // A model saved whole has `model.`; one inside a model with another
     // modality has `model.language_model.` (Qwen3.5, Qwen3-ASR),
@@ -851,6 +888,7 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
         LayerKind::Attention => Mixer::Attention(attention(r, c, &p, i)?),
         LayerKind::Linear => Mixer::Linear(linear(r, c, &p)?),
         LayerKind::Recurrence => Mixer::Recurrence(recurrence(r, c, &p)?),
+        LayerKind::Scan => Mixer::Scan(scan(r, c, &p)?),
     };
     // Gemma's post_attention_layernorm is the norm after attention;
     // its pre_feedforward_layernorm is the usual one before the MLP.
@@ -872,6 +910,8 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
             norm("pre_feedforward_layernorm")?,
             Some(norm("post_feedforward_layernorm")?),
         )
+    } else if *kind == LayerKind::Scan {
+        (None, Vec::new(), None) // its mixer is all
     } else {
         let before_mlp = match c.architecture {
             Architecture::VaultGemma => "pre_feedforward_layernorm",
@@ -900,6 +940,7 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
         post_attn_norm,
         mlp_norm,
         mlp: match c.moe_of(i) {
+            None if *kind == LayerKind::Scan => None,
             None => Some(load_mlp(r, &format!("{p}.mlp"), QWEN_MLP, ff, d)?),
             Some(m) => match m.shared {
                 Some(ff) if m.normed => Some(load_mlp(r, &format!("{p}.mlp"), QWEN_MLP, ff, d)?),
@@ -1037,6 +1078,7 @@ fn load_final(
         None => {
             let name = match c.architecture {
                 Architecture::RecurrentGemma => "final_norm.weight",
+                Architecture::Mamba2 => "norm_f.weight",
                 _ => "norm.weight",
             };
             Ok((r.norm(name, c.hidden_size)?, None))
@@ -1977,6 +2019,30 @@ fn recurrence(
     })
 }
 
+fn scan(
+    r: &Reader<'_>,
+    c: &LlamaConfig,
+    p: &str,
+) -> Result<ScanLayerWeights<Vec<f32>, Matrix>, ModelError> {
+    let m = (c.scan)
+        .ok_or_else(|| ModelError::Config("a Mamba 2 layer without its shape".to_string()))?;
+    let (d, conv, h) = (c.hidden_size, m.conv_dim(), m.heads);
+    let name = |t: &str| format!("{p}.mixer.{t}");
+    Ok(ScanLayerWeights {
+        w_in: r.matrix(&name("in_proj"), [m.in_width(), d])?,
+        conv: r.get(&name("conv1d.weight"), &[conv, 1, m.taps])?,
+        conv_bias: r.get(&name("conv1d.bias"), &[conv])?,
+        decay: {
+            let logs = r.get(&name("A_log"), &[h])?;
+            logs.into_iter().map(|a| -a.exp()).collect()
+        },
+        skip: r.get(&name("D"), &[h])?,
+        step_bias: r.get(&name("dt_bias"), &[h])?,
+        norm: r.get(&name("norm.weight"), &[m.inner()])?,
+        w_out: r.matrix(&name("out_proj"), [d, m.inner()])?,
+    })
+}
+
 /// What a tensor is used for, which decides how it may be stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TensorKind {
@@ -2094,6 +2160,16 @@ impl<T> LlamaWeights<T> {
                     gates: f(&w.gates, Small)?,
                     gate_bias: f(&w.gate_bias, Bias)?,
                     decay: f(&w.decay, Small)?,
+                    w_out: f(&w.w_out, Matrix)?,
+                }),
+                Mixer::Scan(w) => Mixer::Scan(ScanLayerWeights {
+                    w_in: f(&w.w_in, Matrix)?,
+                    conv: f(&w.conv, Small)?,
+                    conv_bias: f(&w.conv_bias, Bias)?,
+                    decay: f(&w.decay, Small)?,
+                    skip: f(&w.skip, Small)?,
+                    step_bias: f(&w.step_bias, Small)?,
+                    norm: f(&w.norm, Norm)?,
                     w_out: f(&w.w_out, Matrix)?,
                 }),
             };

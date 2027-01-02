@@ -126,23 +126,25 @@ fn gemma4_tokens_on_the_gpu_match_transformers() {
     println!("{name}: transformers' tokens on the GPU with every plan; f16 as on the CPU");
 }
 
-/// RecurrentGemma (make_recurrentgemma_fixtures.py): transformers' tokens in
+/// RecurrentGemma (make_recurrentgemma_fixtures.py) and Mamba 2
+/// (make_mamba2_fixtures.py), which has no attention: transformers' tokens in
 /// f32 in a batch, which reads its prompts in chunks, and f16 against f16 on
 /// the CPU.
 #[test]
 #[ignore = "needs a CUDA GPU"]
-fn recurrentgemma_tokens_on_the_gpu_match_transformers() {
-    let name = "tiny_recurrentgemma";
-    let text = std::fs::read_to_string(fixture("tiny_recurrentgemma_ref.json")).unwrap();
-    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-    let [prompts, want] = ["prompts", "greedy_12"]
-        .map(|key| serde_json::from_value::<Vec<Vec<u32>>>(json[key].clone()).unwrap());
-    let half = Precision::all(Dtype::F16);
-    let on_cpu = generate_batch(&mut tiny(CpuBackend, name, half), &prompts, 12, &[]).unwrap();
-    for (precision, want) in [(Precision::default(), want), (half, on_cpu)] {
-        let mut gpu = tiny(CudaBackend::new().unwrap(), name, precision);
-        let got = generate_batch(&mut gpu, &prompts, 12, &[]).unwrap();
-        assert_eq!(got, want, "{precision:?}");
+fn recurrent_models_tokens_on_the_gpu_match_transformers() {
+    for name in ["tiny_recurrentgemma", "tiny_mamba2"] {
+        let text = std::fs::read_to_string(fixture(&format!("{name}_ref.json"))).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let [prompts, want] = ["prompts", "greedy_12"]
+            .map(|key| serde_json::from_value::<Vec<Vec<u32>>>(json[key].clone()).unwrap());
+        let half = Precision::all(Dtype::F16);
+        let on_cpu = generate_batch(&mut tiny(CpuBackend, name, half), &prompts, 12, &[]).unwrap();
+        for (precision, want) in [(Precision::default(), want), (half, on_cpu)] {
+            let mut gpu = tiny(CudaBackend::new().unwrap(), name, precision);
+            let got = generate_batch(&mut gpu, &prompts, 12, &[]).unwrap();
+            assert_eq!(got, want, "{name}, {precision:?}");
+        }
     }
 }
 
