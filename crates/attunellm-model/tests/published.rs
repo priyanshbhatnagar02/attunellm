@@ -74,7 +74,10 @@ fn open(dir: &Path) -> Result<(LlamaConfig, String, Noting), ModelError> {
         None => (
             match is_native(dir) {
                 true => native_files(dir)?.config.to_string(),
-                false => std::fs::read_to_string(dir.join("config.json")).unwrap(),
+                false => {
+                    let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+                    attunellm_model::config::plain_json(&text).into_owned()
+                }
             },
             open_model_weights(dir)?,
         ),
